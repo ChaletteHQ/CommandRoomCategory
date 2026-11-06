@@ -2,6 +2,12 @@
 
 What changed in each update, newest first. This file is generated from the release manifests by the maintainer's tooling and is not edited by hand.
 
+## v5.36.0 (2026-11-06)
+
+The Hub can send and draft for you, and gains Review and Week tabs.
+
+- This update lets the Hub send a reply or save a draft through your mail itself, and adds two tabs. Review holds the open questions and proposed closes, each one accepted with a click. Week shows what was decided, what went quiet and the recap. Command Room now asks before it learns from your corrections and shows each change it made. Nothing for you to do.
+
 ## v5.35.0 (2026-11-04)
 
 Command Room Hub: one private page with a Start button for your morning.
