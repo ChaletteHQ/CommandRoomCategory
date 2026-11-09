@@ -767,7 +767,10 @@ class LegacyBackend:
         recurrence: Optional[str] = None,
         **_ignored: Any,
     ) -> Planned:
-        """Today's arguments, today's names. Nothing about this path changes."""
+        """Today's arguments, today's names, for any chat that may register."""
+        shelved = _shelved_refusal(task_id)
+        if shelved is not None:
+            return shelved
         args: dict = {
             "taskId": task_id,
             "prompt": prompt,
@@ -974,9 +977,23 @@ COCKPIT_TASK_PREFIX = "cockpit-"
 #: The one-task cockpit of cr1#614, superseded by the four; the bridge removes it.
 ONE_TASK_COCKPIT_ID = "cockpit"
 
-REINSTALL_LINE = ("Your scheduled chats were reinstalled: {kept} are set up fresh; "
+REINSTALL_LINE = ("Your scheduled chats were reinstalled: {kept} {kept_verb} set up fresh; "
                   "{removed} were removed, because the Command Room Hub shows them now "
                   "(their typed phrases still work).")
+#: cr1#889: with only the chats actually gone named, one name is possible.
+REINSTALL_LINE_ONE = ("Your scheduled chats were reinstalled: {kept} {kept_verb} set up fresh; "
+                      "{removed} was removed, because the Command Room Hub shows it now "
+                      "(its typed phrase still works).")
+#: cr1#890: said for a chat the reinstall keeps whose create this scheduler
+#: refused: the working chat was not deleted.
+REINSTALL_KEPT_AS_WAS_LINE = "{names} was left as it was, because it could not be set up again here."
+#: cr1#889: said for a chat the reinstall keeps that could not be set up.
+REINSTALL_NOT_SET_UP_LINE = ("{names} could not be set up; say `set up command room "
+                             "schedules` to add it.")
+REINSTALL_NOT_SET_UP_BARE_LINE = ("{names} could not be set up: say `change my schedule` to pick "
+                                  "another time, then `set up command room schedules` to add it.")
+#: cr1#890: the advice instead, when the owner's own time is what was refused.
+REINSTALL_OWN_TIME_ADVICE = " Your own time for it is one this scheduler will not take: say `change my schedule` to pick another."
 #: Said when the bridge removed the one-task Hub of the first build (cr1#679).
 HUB_ONE_TASK_LINE = "Your Command Room Hub needs its new tasks: say `update my hub`."
 REINSTALL_NOTHING_LINE = "Your scheduled chats were already the reinstalled set; nothing changed."
@@ -985,17 +1002,71 @@ REINSTALL_NOTHING_LINE = "Your scheduled chats were already the reinstalled set;
 REINSTALL_CREATED_ONLY_LINE = "Your scheduled chats are set up: {kept}."
 
 
-def reinstall_line(created_names, removed_names) -> str:
+#: cr1#942: a chat the reinstall found already on the seat is kept, never set
+#: up a second time; the line names it as kept beside the removed ones.
+REINSTALL_KEPT_LINE = ("Your scheduled chats were reinstalled: {kept} {kept_verb} kept; "
+                       "{removed} {removed_verb} removed, because the Command Room Hub shows "
+                       "{them} now ({their} typed {phrase} still {work}).")
+#: cr1#942 review: chats removed and nothing set up or kept (never "nothing is
+#: set up fresh").
+REINSTALL_REMOVED_ONLY_LINE = ("Your scheduled chats were reinstalled: {removed} {removed_verb} "
+                               "removed, because the Command Room Hub shows {them} now ({their} "
+                               "typed {phrase} still {work}).")
+#: cr1#942: a kept chat whose body this version rewrote (a prompt-only update).
+REINSTALL_REFRESHED_LINE = "{names} {verb} this version's instructions, at {its} own time."
+#: cr1#942: every chat was already on the seat and only its instructions moved.
+REINSTALL_IN_PLACE_LINE = "Your scheduled chats were already in place."
+#: cr1#942 (the owner's ruling 2026-11-09): the reinstall never deletes a copy
+#: of a surviving chat. A task the seat carries twice is named, in the health
+#: check's words (`copies_note`), and the owner deletes the extra copy.
+REINSTALL_DUPLICATE_LINE = ("{names} is set up twice, so it runs twice; delete the extra copy "
+                            "in your scheduled tasks.")
+#: cr1#942: a second copy that is paused does not fire, so it does not run twice.
+REINSTALL_PAUSED_COPY_LINE = ("{names} has a second, paused copy; delete the extra copy "
+                              "in your scheduled tasks.")
+#: cr1#942: the scheduler's listing could not be read, so nothing was checked
+#: and nothing was set up (a create here could only be a second copy).
+REINSTALL_UNCHECKED_LINE = ("Your scheduled tasks could not be checked, so nothing was set up "
+                            "or removed; say `set up command room schedules` to check them again.")
+#: cr1#942 review: the listing did not carry a survivor the stored map holds a
+#: trigger for, so the check could not confirm it and nothing was set up.
+REINSTALL_UNCONFIRMED_LINE = ("The task check could not confirm {names}, so nothing was set up "
+                              "for {them}; say `set up command room schedules` to check again.")
+
+
+def reinstall_line(created_names, removed_names, kept_names=(), updated_names=()) -> str:
     """The ONE sentence the bridge says after a reinstall, composed here so
-    the bridge never counts or names the chats itself."""
+    the bridge never counts or names the chats itself. `kept_names` are the
+    chats found already on the seat and kept (cr1#942); `updated_names` the
+    kept ones that took this version's instructions, so the line never says
+    nothing changed when a body was rewritten."""
     created = [str(n) for n in (created_names or []) if str(n).strip()]
     removed = [str(n) for n in (removed_names or []) if str(n).strip()]
+    kept = [str(n) for n in (kept_names or []) if str(n).strip()]
+    updated = [str(n) for n in (updated_names or []) if str(n).strip()]
+    refreshed = (" " + REINSTALL_REFRESHED_LINE.format(
+        names=_join_names(updated), verb="have" if len(updated) > 1 else "has",
+        its="their" if len(updated) > 1 else "its")) if updated else ""
     if not created and not removed:
-        return REINSTALL_NOTHING_LINE
+        return (REINSTALL_IN_PLACE_LINE + refreshed) if updated else REINSTALL_NOTHING_LINE
     if not removed:
-        return REINSTALL_CREATED_ONLY_LINE.format(kept=_join_names(created))
-    return REINSTALL_LINE.format(kept=_join_names(created) or "nothing",
-                                 removed=_join_names(removed) or "none")
+        return REINSTALL_CREATED_ONLY_LINE.format(kept=_join_names(created)) + refreshed
+    if not created:
+        one = len(removed) == 1
+        if not kept:
+            return REINSTALL_REMOVED_ONLY_LINE.format(
+                removed=_join_names(removed), removed_verb="was" if one else "were",
+                them="it" if one else "them", their="its" if one else "their",
+                phrase="phrase" if one else "phrases", work="works" if one else "work") + refreshed
+        return REINSTALL_KEPT_LINE.format(
+            kept=_join_names(kept), kept_verb="are" if len(kept) > 1 else "is",
+            removed=_join_names(removed), removed_verb="was" if one else "were",
+            them="it" if one else "them", their="its" if one else "their",
+            phrase="phrase" if one else "phrases", work="works" if one else "work") + refreshed
+    template = REINSTALL_LINE_ONE if len(removed) == 1 else REINSTALL_LINE
+    return template.format(kept=_join_names(created) or "nothing",
+                           kept_verb="are" if len(created) > 1 else "is",
+                           removed=_join_names(removed)) + refreshed
 
 
 def record_trigger_map(workspace_root, task_id: str, row: dict,
@@ -1299,6 +1370,9 @@ class CloudTriggersBackend:
         on_date=None,
         run_once_at: Optional[str] = None,
     ) -> Planned:
+        shelved = _shelved_refusal(task_id)
+        if shelved is not None:
+            return shelved
         gate = self.registration_gate()
         if not gate["allowed"]:
             return Refusal(
@@ -1897,6 +1971,72 @@ def _rec_get(rec, key):
     return rec.get(key) if isinstance(rec, dict) else None
 
 
+def place_listing_rows(registered, *, basename: str, task_ids=None,
+                       trigger_map: Optional[dict] = None) -> list:
+    """The listing with each raw row given its task id (cr1#923, cr1#733).
+
+    A raw trigger row (`{trigger_id | id, name, ...}`) carries no `taskId`;
+    only `normalize` sets one. A row is this folder's task by its exact name
+    (`trigger_name(task_id, basename)`), or by the trigger id the stored map
+    holds for it, which is what finds a task the owner renamed. A row that
+    already has a task id, and a name for another folder, come through as
+    they were. Never raises; the input is not changed."""
+    sc = _schedule_config()
+    ids = list(task_ids) if task_ids is not None else (
+        list(sc.DEFAULT_SCHEDULES) + [t for t in sc.SILENT_TASKS
+                                      if t not in sc.DEFAULT_SCHEDULES])
+    names = {}
+    if basename:
+        for tid in ids:
+            try:
+                names[trigger_name(tid, basename)] = tid
+            except Exception:  # noqa: BLE001 - an unknown id names nothing
+                continue
+    by_trigger = {}
+    wanted = set(ids)
+    for tid, row in (trigger_map or {}).items():
+        if tid in wanted and isinstance(row, dict) and row.get("trigger_id"):
+            by_trigger[str(row["trigger_id"])] = tid
+    out = []
+    for rec in registered or []:
+        if isinstance(rec, dict) and not rec.get("taskId"):
+            trig = rec.get("trigger_id") or rec.get("id")
+            name = rec.get("name")
+            tid = (names.get(name) if isinstance(name, str) else None) \
+                or (by_trigger.get(str(trig)) if trig else None)
+            if tid:
+                rec = dict(rec, taskId=tid, trigger_id=trig)
+        out.append(rec)
+    return out
+
+
+def duplicate_tasks(records, *, basename: str = "") -> dict:
+    """`{task_id: [trigger_id, ...]}` for every task running more than once
+    among `records` (cr1#923): each copy fires, so the task runs twice.
+
+    Only copies that fire count: a paused copy (`enabled is False`) does not,
+    and one trigger listed twice (overlapping pages, or a raw row beside its
+    normalized record) is one copy. With a `basename`, a record whose name is
+    another folder's (`... - Command Room (<other>)`) is not this folder's
+    copy: `normalize` reads identity from the name's prefix alone, so two
+    workspaces' Maintenance would otherwise read as one task twice."""
+    suffix = f" - Command Room ({basename})" if basename else ""
+    seen: dict = {}
+    for rec in records or []:
+        tid = _rec_get(rec, "taskId")
+        if not tid or _rec_get(rec, "enabled") is False:
+            continue
+        name = _rec_get(rec, "name") or _rec_get(rec, "description")
+        if (suffix and isinstance(name, str) and " - Command Room (" in name
+                and not name.endswith(suffix)):
+            continue
+        trig = _rec_get(rec, "trigger_id")
+        copies = seen.setdefault(str(tid), [])
+        if trig is None or trig not in copies:
+            copies.append(trig)
+    return {tid: trigs for tid, trigs in seen.items() if len(trigs) > 1}
+
+
 def compose_registration_body(task_id: str, *, basename: str,
                               plugin_version: str, abs_path: str,
                               writer_pair=None, discover_block=None,
@@ -1941,11 +2081,17 @@ def plan_registration(tools=None, *, workspace_root, abs_path: Optional[str] = N
     """Plan the whole registration for THIS seat (MUST 4). Pure: no call.
 
     Returns `{"ok", "reason", "line", "backend", "pair", "creates",
-    "updates", "current", "refused"}`:
+    "updates", "current", "refused", "duplicates"}` (`duplicates`: each task
+    this folder has registered more than once, `{task_id: [trigger_id]}`,
+    cr1#923). A raw listing row is placed by its exact name or stored trigger
+    id first (`place_listing_rows`), so an unnormalised listing never plans a
+    second copy of a task it already carries:
       * the availability guard refuses (no scheduler, a shut gate, or - on
         the cloud backend - no bakeable writer pair) -> `ok: False` with its
         ONE sentence and nothing planned;
-      * otherwise per task: no registered record -> a `plan_create`; a record
+      * otherwise per task: a shelved id with no registered record -> refused
+        with its `shelved_line` (cr1#847: no path registers one); no registered
+        record -> a `plan_create`; a record
         whose prompt is None -> skipped (unknown, never rewritten); a record
         for ANOTHER workspace folder -> refused with its sentence; a record
         whose body `prompts_equivalent` the composed one -> `current` (no
@@ -1997,7 +2143,8 @@ def plan_registration(tools=None, *, workspace_root, abs_path: Optional[str] = N
                                       writer_pair=writer_pair, env=env)
     out = {"ok": False, "reason": avail.get("reason"),
            "line": avail.get("line") or "", "backend": None, "pair": None,
-           "creates": [], "updates": [], "current": [], "refused": []}
+           "creates": [], "updates": [], "current": [], "refused": [],
+           "duplicates": {}}
     if not avail.get("available"):
         return out
     backend, _found = select_backend(sc._tool_names(tools))
@@ -2019,6 +2166,12 @@ def plan_registration(tools=None, *, workspace_root, abs_path: Optional[str] = N
         out["reason"] = REASON_FOREIGN_FOLDER
         out["line"] = FOREIGN_FOLDER_LINE
         return out
+    stored = _resolve_trigger_map(trigger_map, workspace_root or None)
+    # cr1#923: a raw listing row has no `taskId` until it is placed. Unplaced,
+    # it read as no chat, and `set up command room schedules` after the Hub
+    # set-up created Maintenance a second time.
+    registered = place_listing_rows(registered, basename=basename,
+                                    task_ids=task_ids, trigger_map=stored)
     seat = seat_records(registered, abs_path=path,
                         declaration=(declaration if declaration is not None
                                      else _read_declaration(workspace_root)))
@@ -2032,11 +2185,16 @@ def plan_registration(tools=None, *, workspace_root, abs_path: Optional[str] = N
     out.update(ok=True, reason=None, line="", backend=backend.id, pair=pair)
     on_date = on_date or _dt.date.today()
     by_task = _registered_by_task(seat["own"])
-    stored = _resolve_trigger_map(trigger_map, workspace_root or None)
+    out["duplicates"] = duplicate_tasks(seat["own"], basename=basename)
     if uncomposed_current:
         out["not_compared"] = []
     for task_id in task_ids or []:
         rec = by_task.get(task_id)
+        if rec is None and sc.is_shelved(task_id):
+            out["refused"].append({"task_id": task_id,
+                                   "line": sc.shelved_line(task_id),
+                                   "reason_code": REASON_SHELVED})
+            continue
         body = None
         if not uncomposed_current or composer_reachable(task_id, plugin_root):
             body = compose_registration_body(
@@ -2093,6 +2251,19 @@ def plan_registration(tools=None, *, workspace_root, abs_path: Optional[str] = N
             out["updates"].append(plan)
     return out
 
+
+#: cr1#847 - a shelved chat is never registered by any path.
+REASON_SHELVED = "shelved"
+
+
+def _shelved_refusal(task_id: str) -> Optional[Refusal]:
+    """The refusal both backends' `plan_create` return for a shelved id, so the
+    code route is closed whatever calls it; None for any other id."""
+    sc = _schedule_config()
+    if not sc.is_shelved(task_id):
+        return None
+    return Refusal(line=sc.shelved_line(task_id), reason_code=REASON_SHELVED,
+                   task_id=task_id)
 
 #: SCHEDREG1 review B-3 - a registration bound to a folder that is not this
 #: workspace's is refused, in one sentence a customer can act on.
@@ -2272,16 +2443,29 @@ def bridge_plan(tools, *, workspace_root, abs_path: Optional[str] = None,
     the mapped ids, with every CREATE dropped (a mapped chat missing from the
     listing is the customer's to re-add, never the bridge's).
 
-    `reinstall=True` is the SHELVE1 path (cr1#618, the owner's ruling
-    2026-11-03), the cloud backend only: every Command Room chat and silent
-    task of the previous version that the listing carries for this folder is
-    planned as a DELETE (`removals`), and the first-install set is planned as
-    CREATES, fresh; the cockpit's own tasks are never touched. The answer
-    adds `removals` (one `CallPlan` per trigger, with its display name),
-    `removed_names`, `created_names` and `reinstall_line`, the one sentence
-    the bridge says. A seat whose listing carries nothing of Command Room's
-    plans the creates alone; a legacy scheduler refuses with the invite line
-    as before, because it has no delete.
+    `reinstall=True` is the SHELVE1 path (cr1#618), the cloud backend only,
+    under the owner's ruling of 2026-11-09 (cr1#942), which replaced the
+    2026-11-03 delete-and-recreate rule: the reinstall never deletes a
+    surviving chat. Morning Brief and Maintenance go through
+    `plan_registration` with the listing, placed first by `place_listing_rows`
+    (exact name, or the stored trigger id): one on the seat is kept
+    (`current`, or a prompt-only `update`, its time untouched), a task carried
+    twice is named in `duplicates` and the line and never removed, and a
+    CREATE is planned only when the listing was read (`registered` a list)
+    and neither it nor the stored trigger map knows the survivor: one the map
+    holds a trigger for but the listing does not carry (an unpaged or empty
+    read) is `unconfirmed`, never created. `registered=None` plans nothing and
+    says the check could not run. A shelved or retired chat is planned as a
+    DELETE (`removals`) only when the listing's own record names it (a
+    `taskId`) and its folder path digests as this seat's; a second computer
+    at the same folder path digests the same, so its retired chat can be
+    removed too (the ruling retires it anyway). The cockpit's own
+    tasks are never touched. The answer adds `removals`, `removed_names`,
+    `created_names`, `kept_names`, `updated_names`, `copies` and
+    `reinstall_line`, the one sentence the bridge says, and `gone_ids`, the
+    removed ids, which never include a survivor (cr1#889). The creates carry
+    the customer's own times (cr1#890). A legacy scheduler refuses with the
+    invite line as before.
     """
     sc = _schedule_config()
     if reinstall:
@@ -2289,7 +2473,7 @@ def bridge_plan(tools, *, workspace_root, abs_path: Optional[str] = None,
             tools, workspace_root=workspace_root, abs_path=abs_path,
             registered=registered, plugin_version=plugin_version, tz_name=tz_name,
             writer_pair=writer_pair, discover_block=discover_block, on_date=on_date,
-            plugin_root=plugin_root, env=env)
+            plugin_root=plugin_root, env=env, trigger_map=trigger_map)
     stored = _resolve_trigger_map(trigger_map, workspace_root or None)
     mapped = sorted(k for k, v in stored.items() if isinstance(v, dict))
     if not mapped:
@@ -2354,48 +2538,188 @@ def bridge_plan(tools, *, workspace_root, abs_path: Optional[str] = None,
 BODIES_NOT_COMPARED_NOTE = "bodies not compared here"
 
 
+def _with_tail(line: str, tail: str) -> str:
+    """The reinstall line with its extra sentences. When the line alone would
+    say nothing changed and a sentence follows, that sentence is the line:
+    something did happen (cr1#889 review)."""
+    if tail.strip() and line == REINSTALL_NOTHING_LINE:
+        return tail.strip()
+    return line + tail
+
+
+def _reinstall_crons(workspace_root, task_ids) -> dict:
+    """cr1#890: the cron each chat the reinstall sets up fresh is created
+    with, from the customer's own schedule (`load_schedule_config`: their
+    override when they moved it, a renamed predecessor's when it carries one,
+    else the shipped default). An unreadable folder gives `{}`, which is
+    today's shipped defaults."""
+    if not str(workspace_root or "").strip():
+        return {}
+    sc = _schedule_config()
+    try:
+        merged = sc.load_schedule_config(
+            Path(workspace_root) / "_hq" / "data" / "entities.json")
+    except Exception:  # noqa: BLE001 - a plan never raises on a config read
+        return {}
+    return {tid: merged[tid]["cron"] for tid in task_ids
+            if isinstance(merged.get(tid), dict) and merged[tid].get("cron")}
+
+
+def _reinstall_place_ids() -> list:
+    """The ids a reinstall listing row is placed under: the shipped chats and
+    silent tasks (the survivors among them). Never a cockpit task
+    (`cockpit-…`): those are `cockpit-setup`'s."""
+    sc = _schedule_config()
+    out = []
+    for tid in list(sc.DEFAULT_SCHEDULES) + list(sc.SILENT_TASKS):
+        tid = str(tid or "").strip()
+        if tid and tid not in out and not tid.startswith(COCKPIT_TASK_PREFIX):
+            out.append(tid)
+    return out
+
+
+def _survivor_copy(copies, stored_row, here=None):
+    """The one copy of a surviving chat the reinstall plans against (cr1#942):
+    one bound to this seat's folder first, then the copy whose trigger the
+    stored map holds and that fires, then any that fires, then the mapped
+    one, then the first. Nothing is ever deleted on account of the choice."""
+    if not copies:
+        return None
+    sc = _schedule_config()
+    stored_trig = str((stored_row or {}).get("trigger_id") or "") if isinstance(stored_row, dict) else ""
+
+    def rank(rec):
+        where = record_device_path(rec)
+        mine = bool(here) and bool(where) and sc.device_digest(where) == here
+        on = _rec_get(rec, "enabled") is not False
+        mapped = bool(stored_trig) and str(_rec_get(rec, "trigger_id") or "") == stored_trig
+        return (0 if mine else 1, 0 if (mapped and on) else 1 if on else 2 if mapped else 3)
+
+    return sorted(copies, key=rank)[0]
+
+
+def _all_copies(records) -> dict:
+    """`{task_id: [trigger_id, ...]}` for every task listed more than once,
+    a paused copy included (one trigger listed twice is one copy)."""
+    seen: dict = {}
+    for rec in records or []:
+        tid = _rec_get(rec, "taskId")
+        if not tid:
+            continue
+        trig = _rec_get(rec, "trigger_id")
+        copies = seen.setdefault(str(tid), [])
+        if trig is None or trig not in copies:
+            copies.append(trig)
+    return {tid: trigs for tid, trigs in seen.items() if len(trigs) > 1}
+
+
 def _bridge_reinstall_plan(tools, *, workspace_root, abs_path, registered,
                            plugin_version, tz_name, writer_pair, discover_block,
-                           on_date, plugin_root, env) -> dict:
-    """SHELVE1: the bridge's reinstall plan (see `bridge_plan`). Pure."""
+                           on_date, plugin_root, env, trigger_map=None) -> dict:
+    """SHELVE1: the bridge's reinstall plan (see `bridge_plan`). Pure.
+
+    cr1#942 (the owner's ruling 2026-11-09): the reinstall never deletes a
+    surviving chat. Morning Brief and Maintenance are planned by
+    `plan_registration` over the listing, placed first by `place_listing_rows`
+    (exact name, or the stored trigger id): a survivor on the seat is kept
+    (`current`, or a prompt-only `update`), a duplicate is named and never
+    removed, and a create is planned only when the listing was read and the
+    survivor is not on it. `registered=None` (the readback failed) plans no
+    create: a create then could only be a second copy."""
     sc = _schedule_config()
     backend, _found = select_backend(sc._tool_names(tools))
     out: Dict[str, Any] = {"ok": False, "first_registration_needed": False,
                            "reinstall": True, "line": "", "creates": [], "updates": [],
                            "current": [], "refused": [], "removals": [],
-                           "removed_names": [], "created_names": [], "reinstall_line": ""}
+                           "removed_names": [], "created_names": [], "kept_names": [],
+                           "updated_names": [], "reinstall_line": "", "gone_ids": [],
+                           "duplicates": {}, "copies": {}, "listing_loaded": False}
     if backend is None or backend.id != "cloud":
         out["line"] = sc.setup_invite_line(
             tools, workspace_root=workspace_root, abs_path=abs_path, env=env,
             invite=FIRST_REGISTRATION_INVITE, alternative=FIRST_REGISTRATION_ALTERNATIVE)
         out["reason"] = "legacy_backend" if backend is not None else "no_scheduler"
         return out
+    # cr1#942: no listing is not an empty account. `[]` is a listing that was
+    # read and carries nothing (the readback rule: never substitute `[]` for a
+    # failed read), so its survivors are missing and are created; `None` (or
+    # anything that is not a list) is a read that did not happen, so nothing
+    # is checked, nothing is created and nothing is removed.
+    if not isinstance(registered, (list, tuple)):
+        out.update(ok=True, backend=backend.id, reason="listing_unavailable",
+                   reinstall_line=REINSTALL_UNCHECKED_LINE, lines_if_failed={})
+        return out
+    out["listing_loaded"] = True
     path = _seat_path(abs_path, env)
-    records = [r for r in (registered or []) if isinstance(r, (TaskRecord, dict))]
-    kept, _unplaced = _seat_placed(records, path, workspace_root) if records else ({}, [])
-    for rec in records:
+    basename = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    here = sc.device_digest(path) if path else None
+    try:
+        stored = _resolve_trigger_map(trigger_map, workspace_root or None)
+    except Exception:  # noqa: BLE001 - no map leaves the names to decide
+        stored = {}
+    stored = stored if isinstance(stored, dict) else {}
+    given = [r for r in registered if isinstance(r, (TaskRecord, dict))]
+    tagged = {id(r) for r in given if _rec_get(r, "taskId")}
+    # cr1#942: a raw listing row carries no `taskId`. Unplaced, a surviving
+    # chat read as missing and was set up a second time beside itself.
+    records = place_listing_rows(given, basename=basename,
+                                 task_ids=_reinstall_place_ids(), trigger_map=stored)
+    own = seat_records(records, abs_path=path, declaration={})["own"]
+    survivors = sorted(sc.FIRST_INSTALL_TASK_IDS)
+    # The shelved and retired chats of the previous version are removed only
+    # when they are certainly this seat's: the scheduler's own record names
+    # the task (a `taskId` the listing carried, never a row placed by name)
+    # and its folder is this seat's folder. A survivor is never removed.
+    # Honest limit: `device_digest` hashes the folder path alone, so a second
+    # computer whose folder sits at the same path (one synced folder, the same
+    # user path) reads as this seat, and its retired chat can be removed here
+    # too. That chat is one the ruling retires anyway; a survivor never is.
+    planned_trigs = set()
+    for rec in own:
         tid = str(_rec_get(rec, "taskId") or "").strip()
         trigger_id = _rec_get(rec, "trigger_id")
-        if not tid or not trigger_id:
+        if not tid or not trigger_id or tid in survivors or id(rec) not in tagged:
             continue
-        if tid in kept and kept[tid] is not rec:
-            continue  # another computer's registration of the same id
+        where = record_device_path(rec)
+        if not (here and where and sc.device_digest(where) == here):
+            continue  # a folder this seat cannot vouch for is not this seat's to remove
+        if str(trigger_id) in planned_trigs:
+            continue  # one trigger listed twice is one delete
         plan = backend.plan_delete(tid, trigger_id=str(trigger_id), by_bridge=True)
         if isinstance(plan, Refusal):
             continue  # a cockpit task, or an id Command Room does not know
+        planned_trigs.add(str(trigger_id))
         out["removals"].append(plan)
         if tid == ONE_TASK_COCKPIT_ID:
             # cr1#679: the one-task Hub of the first build is not a chat the
             # Hub replaced; the line says to set the Hub up instead of naming it.
             out["hub_one_task_removed"] = True
-            continue
-        out["removed_names"].append(sc.task_display_name(tid))
+    keep, ordered = {}, []
+    for tid in survivors:
+        copies = [r for r in own if str(_rec_get(r, "taskId") or "") == tid]
+        chosen = _survivor_copy(copies, stored.get(tid), here)
+        if chosen is not None:
+            keep[tid] = chosen
+            # The planner keeps the LAST record per id: the chosen copy goes last.
+            ordered.extend([r for r in copies if r is not chosen] + [chosen])
+    # cr1#942 review: a listing is one unpaged read, and a session can read an
+    # empty store while the chats exist. A survivor the listing does not carry
+    # but the stored map holds a trigger for is UNKNOWN, never missing: no
+    # create. Only a survivor neither the listing nor the map knows is created.
+    unconfirmed = [t for t in survivors if t not in keep
+                   and isinstance(stored.get(t), dict) and stored[t].get("trigger_id")]
+    out["unconfirmed"] = unconfirmed
+    # cr1#942: the survivors go through the one planner WITH the listing, so a
+    # chat already on the seat is `current` or an `update` (its time
+    # untouched) and only a missing one is a create. cr1#890: a create keeps
+    # the customer's own time.
+    crons = _reinstall_crons(workspace_root, sc.FIRST_INSTALL_TASK_IDS)
     planned = plan_registration(
         tools, workspace_root=workspace_root, abs_path=abs_path,
-        task_ids=sorted(sc.FIRST_INSTALL_TASK_IDS), registered=[],
+        task_ids=[t for t in survivors if t not in unconfirmed], registered=ordered,
         plugin_version=plugin_version, tz_name=tz_name, writer_pair=writer_pair,
-        discover_block=discover_block, on_date=on_date, plugin_root=plugin_root,
-        env=env, trigger_map={})
+        crons=crons, discover_block=discover_block, on_date=on_date,
+        plugin_root=plugin_root, env=env, trigger_map=stored, declaration={})
     if not planned.get("ok"):
         out["line"] = planned.get("line") or ""
         out["reason"] = planned.get("reason")
@@ -2403,9 +2727,75 @@ def _bridge_reinstall_plan(tools, *, workspace_root, abs_path, registered,
         return out
     out.update(ok=True, backend=backend.id, pair=planned.get("pair"),
                creates=list(planned.get("creates") or []),
-               refused=list(planned.get("refused") or []))
+               updates=list(planned.get("updates") or []),
+               current=list(planned.get("current") or []),
+               refused=list(planned.get("refused") or []),
+               duplicates=dict(planned.get("duplicates") or {}),
+               copies=_all_copies(ordered))
+    fresh = {p.task_id for p in out["creates"]}
+    reasons = {str((r or {}).get("task_id") or ""): (r or {}).get("reason_code")
+               for r in out["refused"]}
+    out["updated_names"] = [sc.task_display_name(p.task_id) for p in out["updates"]]
+    tail = ""
+    for tid in survivors:
+        if tid in fresh:
+            continue
+        name = sc.task_display_name(tid)
+        if tid in keep:
+            if tid in reasons:
+                # Registered, but this version's body could not be written to
+                # it: the working chat stays as it runs now.
+                tail += " " + REINSTALL_KEPT_AS_WAS_LINE.format(names=name)
+            else:
+                out["kept_names"].append(name)
+            continue
+        if tid in unconfirmed:
+            continue  # said once, below
+        # cr1#889, cr1#890: read as missing, and its create was refused.
+        own_time = ((crons.get(tid) or "") != ((sc.DEFAULT_SCHEDULES.get(tid) or {}).get("cron") or "")
+                    and reasons.get(tid) not in (None, "unknown_timezone", REASON_SHELVED))
+        tail += " " + (REINSTALL_NOT_SET_UP_BARE_LINE if own_time
+                       else REINSTALL_NOT_SET_UP_LINE).format(names=name)
+    if unconfirmed:
+        names = [sc.task_display_name(t) for t in unconfirmed]
+        tail += " " + REINSTALL_UNCONFIRMED_LINE.format(
+            names=_join_names(names), them="them" if len(names) > 1 else "it")
+    for tid in survivors:
+        if tid in out["duplicates"]:
+            tail += " " + REINSTALL_DUPLICATE_LINE.format(names=sc.task_display_name(tid))
+        elif tid in out["copies"]:
+            tail += " " + REINSTALL_PAUSED_COPY_LINE.format(names=sc.task_display_name(tid))
     out["created_names"] = [sc.task_display_name(p.task_id) for p in out["creates"]]
-    out["reinstall_line"] = reinstall_line(out["created_names"], out["removed_names"])
+    # cr1#889: only the removed ids are what the bridge's record step forgets
+    # (`gone_ids`); a survivor is never among them.
+    for plan in out["removals"]:
+        tid = plan.task_id
+        if tid in out["gone_ids"]:
+            continue
+        out["gone_ids"].append(tid)
+        if tid != ONE_TASK_COCKPIT_ID:
+            out["removed_names"].append(sc.task_display_name(tid))
+    out["reinstall_line"] = _with_tail(
+        reinstall_line(out["created_names"], out["removed_names"], out["kept_names"],
+                       out["updated_names"]), tail)
+    # cr1#889 review: a create whose CALL fails at execution is gone too. The
+    # skill says, instead of `reinstall_line`, the line composed here for the
+    # set of creates that failed (ids sorted, joined by commas), so a chat
+    # that failed is never reported as set up.
+    out["lines_if_failed"] = {}
+    ids = sorted(fresh)
+    for mask in range(1, 2 ** len(ids)):
+        failed = [t for i, t in enumerate(ids) if mask & (1 << i)]
+        made = [sc.task_display_name(p.task_id) for p in out["creates"]
+                if p.task_id not in failed]
+        line = _with_tail(reinstall_line(made, out["removed_names"], out["kept_names"],
+                                         out["updated_names"]),
+                          tail + "".join(
+                              " " + REINSTALL_NOT_SET_UP_LINE.format(names=sc.task_display_name(t))
+                              for t in failed))
+        if out.get("hub_one_task_removed"):
+            line += " " + HUB_ONE_TASK_LINE
+        out["lines_if_failed"][",".join(failed)] = line
     if out.get("hub_one_task_removed"):
         out["reinstall_line"] += " " + HUB_ONE_TASK_LINE
     return out
@@ -2625,6 +3015,8 @@ def scheduled_chat_rows(raw_records, *, workspace_root=None, tz_name: str = "",
                                 workspace_root=workspace_root, tz_name=tz_name)
     records = this_seat_chat_records(records, device_path)
     by_task = _registered_by_task(records)
+    here = str(device_path or "").replace("\\", "/").rstrip("/")
+    dupes = duplicate_tasks(records, basename=here.rsplit("/", 1)[-1] if here else "")
     ids = list(task_ids) if task_ids is not None else list(sc.DEFAULT_SCHEDULES)
     rows = []
     for task_id in ids:
@@ -2642,8 +3034,21 @@ def scheduled_chat_rows(raw_records, *, workspace_root=None, tz_name: str = "",
             when = ""
         rows.append({"task_id": task_id, "name": name, "time": when,
                      "enabled": _rec_get(rec, "enabled"),
-                     "registered": True})
+                     "registered": True,
+                     "copies": len(dupes.get(task_id) or []) or 1})
     return rows
+
+
+def copies_note(copies) -> str:
+    """The flag a row registered more than once carries (cr1#923), or ""."""
+    try:
+        n = int(copies or 1)
+    except (TypeError, ValueError):
+        return ""
+    if n < 2:
+        return ""
+    times = "twice" if n == 2 else f"{n} times"
+    return f" (set up {times}, so it runs {times})"
 
 
 #: What a not-yet-registered row says instead of a time (MUST 6).
@@ -2695,9 +3100,11 @@ def scheduled_chat_lines(rows) -> list:
         if not row.get("registered"):
             lines.append(f"{row['name']} — {NOT_RUNNING_YET}")
         elif row.get("enabled") is False:
-            lines.append(f"{row['name']} — {row['time']} (paused)")
+            lines.append(f"{row['name']} — {row['time']} (paused)"
+                         + copies_note(row.get("copies")))
         else:
-            lines.append(f"{row['name']} — {row['time']}")
+            lines.append(f"{row['name']} — {row['time']}"
+                         + copies_note(row.get("copies")))
     return lines
 
 

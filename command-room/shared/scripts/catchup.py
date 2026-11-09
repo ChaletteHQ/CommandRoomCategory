@@ -139,6 +139,18 @@ DEFAULT_CAP_DAYS = 30
 # a widened span, this is the first-run floor every job shares.
 MAINTENANCE_WINDOW_DAYS = DEFAULT_CAP_DAYS
 
+# How far past that bound a CARRY-OVER MARKER is still honoured. The bound
+# caps a gap: a seat that was away. A marker on a recent receipt is not a gap,
+# it is work in progress: the job read those items and is working through
+# them, so items held on a first run's oldest day would otherwise drop off the
+# rolling floor between one fire and the next. The grace is finite because a
+# hold can also be a row that will never be readable; past it the marker is
+# dropped, as a gap's window is, and the job moves on, and the fire says so
+# once (`hold_dropped_span`): what the hold still owed is not read again.
+# Seven days is one weekly cycle of fires, far more than a cap of a dozen items
+# a fire needs to drain.
+HOLD_GRACE_DAYS = 7
+
 # The ONE spelling of the window a job receipt names, reader and writer
 # side (the `WINDOW_INCOMPLETE_FIELD` lesson). A job's own receipt carries
 # the helper's dict under `MAINTENANCE_WINDOW_FIELD`; the run-level
@@ -158,6 +170,81 @@ WINDOW_REASON_FIRST_RUN = "first_run_window"
 
 # Ceiling on how many missed periods one fire will produce deliverables for.
 DEFAULT_PERIOD_CAP = 12
+
+# THE STATUSES THAT MOVE A WINDOW (cr1#740). A receipt says what its run did;
+# only a run that read its whole window may be the basis of the next one.
+# `complete` is that run; `degraded` is a real read over narrower cover (the
+# chat leg's word, cr1#743), its gap named on the receipt. A receipt with no
+# status at all is an older shape written only on completion, and counts.
+# Every other word (`skipped`, `blocked`, `failed`, anything this module
+# does not know) is a run that read nothing, or not all of it: the window
+# stays where the last window-moving receipt left it. Before this rule the
+# newest receipt of ANY status moved the window, so a blocked read's span
+# was never read again, and a seat that skipped for weeks (no connector
+# declared yet) got a 0-day window on its first real run instead of the
+# ruled 30 days. The same vocabulary as the dispatcher's
+# `COMPLETE_RECEIPT_STATUSES` (cr1#760), spelled here too because the
+# dispatcher imports this module.
+WINDOW_MOVING_STATUSES = frozenset({"complete", "degraded"})
+
+
+#: The one exception to the status rule: a leg whose commitment dials are off
+#: still reads its connector for people and project signal (the tasks legs).
+#: Its receipt says `skipped` (nothing captured or closed, the job stays owed)
+#: yet the read happened, whole, so it says so here and it moves the window.
+#: Without it such a seat re-reads the same span on every fire for good.
+WINDOW_READ_FIELD = "window_read"
+
+# THE PAGED WINDOW (cr1#948, cr1#941). A first run, or a long gap, hands a
+# job a 30-day window, and a background fire cannot read 30 days of a busy
+# connector: the inbound-mail run stopped after 2 pages of about 600 threads
+# and re-opened the same 30 days on every fire, and the meeting capture would
+# not start at all. So a job reads its window ONE PAGE per fire, oldest page
+# first, and the receipt's carry-over marker (the same
+# `WINDOW_INCOMPLETE_FIELD`) moves to where the page ended. The next fire
+# opens there, until the window reaches the present. The 30-day bound stands
+# and nothing in it is dropped. `PAGE_FIELD` is the page's dict on the
+# receipt, the one spelling reader and writer side.
+PAGE_FIELD = "window_page"
+# The first page's span, and the bounds every later page is held inside. A
+# page that read to its end doubles the next one (a quiet seat reaches the
+# present in a few fires); a page whose read stopped short halves it (a busy
+# one still moves). A page after a short one keeps its span, so a busy seat
+# does not swing between a page too big and one that fits.
+PAGE_FIRST_DAYS = 3.0
+PAGE_MIN_DAYS = 0.25
+PAGE_MAX_DAYS = float(DEFAULT_CAP_DAYS)
+
+
+def read_reached_end(flag):
+    """The `read_complete` a writer was handed, as True, False or None (cr1#742).
+    None is a caller that predates the flag and counts as a whole read: a
+    scheduled prompt is baked on the seat, so failing closed would hold those
+    seats' windows for good. A word from a model's JSON is read as the word it
+    is ("false" is False), never by truthiness."""
+    if isinstance(flag, str):
+        word = flag.strip().lower()
+        if word in ("false", "no", "0"):
+            return False
+        if word in ("true", "yes", "1"):
+            return True
+        return None
+    return None if flag is None else bool(flag)
+
+
+def receipt_moves_window(status, data=None) -> bool:
+    """Does a receipt with this `status` move its job's window? (cr1#740)
+    None, or an empty string, is an older shape that was only ever written
+    on completion, so it does. `data` is the receipt's own data, for the
+    `WINDOW_READ_FIELD` exception."""
+    if isinstance(data, dict) and data.get(WINDOW_READ_FIELD) is True:
+        return True
+    if status is None:
+        return True
+    if not isinstance(status, str):
+        return False
+    word = status.strip().lower()
+    return (not word) or word in WINDOW_MOVING_STATUSES
 
 
 def _now_local() -> _dt.datetime:
@@ -282,7 +369,12 @@ def receipt_window_marker(window, *, incomplete: bool,
         candidate = start
     if end is not None and candidate > end:
         candidate = end
-    return candidate.isoformat()
+    # cr1#741: an instant, not this machine's wall clock. A seat's fires can
+    # run on machines in two zones; a marker written as naive local text is
+    # read as a different instant on the other one, and the next fetch can
+    # start after the very items it holds. Every reader goes through
+    # `_parse_iso_local`, which takes an offset.
+    return to_connector_iso(candidate)
 
 
 def _coerce_number(value, fallback: float) -> float:
@@ -324,12 +416,25 @@ def last_successful_point(workspace_root, task_id) -> dict:
     basis for the next window's start.
 
     Returns {"dt": datetime|None, "receipt_dt": datetime|None,
-             "incomplete_before": datetime|None} in machine-local naive time.
+             "incomplete_before": datetime|None,
+             "newest_receipt_dt": datetime|None,
+             "held_by_status": str|None} in machine-local naive time.
 
-    `dt` is the marker when the newest receipt carries one, else the newest
-    receipt's own timestamp, else None (never receipted). The NEWEST receipt
-    is the one consulted: a later fire that completed its window is exactly
-    the event that clears an earlier fire's marker.
+    `dt` is the marker when the newest WINDOW-MOVING receipt carries one,
+    else that receipt's own timestamp, else None (never completed). The
+    newest window-moving receipt is the one consulted: a later fire that
+    completed its window is exactly the event that clears an earlier fire's
+    marker.
+
+    cr1#740: a receipt whose status does not move the window
+    (`receipt_moves_window`: skipped, blocked, failed) is read past. A
+    blocked read's span is read again on the next run, and a job whose only
+    receipts are skips (no connector declared yet) is a first run. THIS
+    FILTER IS THE FENCE: remove it and a blocked run moves the window past
+    the mail, items and sessions it never read, with a receipt on the
+    record saying so. `newest_receipt_dt` is the newest receipt of any
+    status, for a reader that wants to know the job fired; `held_by_status`
+    is that receipt's status when it did not move the window, else None.
 
     Raises nothing of its own, but lets a substrate read failure propagate to
     `catchup_window`, which owns the best-effort fallback.
@@ -338,28 +443,57 @@ def last_successful_point(workspace_root, task_id) -> dict:
     accepted = [canonical] + list(TASK_PREDECESSORS.get(canonical, ()))
     newest = None
     newest_dt = None
+    any_dt = None
+    any_status = None
     for r in iter_receipts(workspace_root, task_ids=accepted):
         dt = _to_local_naive(r.get("dt"))
         if dt is None:
             continue
+        if any_dt is None or dt >= any_dt:
+            any_dt, any_status = dt, r.get("status")
+        raw = r.get("raw") if isinstance(r.get("raw"), dict) else {}
+        if not receipt_moves_window(r.get("status"), raw.get("data")):
+            continue  # cr1#740: a run that read nothing holds the window
         if newest_dt is None or dt >= newest_dt:
             newest, newest_dt = r, dt
+    held = (any_status if (any_dt is not None
+                           and (newest_dt is None or any_dt > newest_dt))
+            else None)
     if newest is None:
-        return {"dt": None, "receipt_dt": None, "incomplete_before": None}
+        return {"dt": None, "receipt_dt": None, "incomplete_before": None,
+                "receipt_seq": None, "page": None,
+                "newest_receipt_dt": any_dt, "held_by_status": held}
     raw = newest.get("raw") if isinstance(newest.get("raw"), dict) else {}
     data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
     marker = _incomplete_marker(data)
+    seq = raw.get("seq")
+    if marker is not None:
+        # A capped run stepped back over its own window, so the book position
+        # it opens at steps back with it: rows the cap left past that run's
+        # start reached the book before its receipt and must stay in reach.
+        ran = data.get(MAINTENANCE_WINDOW_FIELD)
+        seq = ran.get("since_seq") if isinstance(ran, dict) else None
     return {
         "dt": marker if marker is not None else newest_dt,
         "receipt_dt": newest_dt,
         "incomplete_before": marker,
+        # cr1#761: where that receipt sits in the book, so a reader can tell
+        # what reached the book after it, whatever the record's own time.
+        "receipt_seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else None,
+        # cr1#948: the page that receipt read, when its job pages its window
+        # (`paged_window`), so the next page is sized from how that one went.
+        "page": (data.get(PAGE_FIELD)
+                 if isinstance(data.get(PAGE_FIELD), dict) else None),
+        "newest_receipt_dt": any_dt,
+        "held_by_status": held,
     }
 
 
 def _window_dict(job_id, basis, *, now: _dt.datetime,
                  last_receipt: Optional[_dt.datetime] = None,
                  incomplete_before: Optional[_dt.datetime] = None,
-                 error: Optional[str] = None) -> dict:
+                 error: Optional[str] = None,
+                 since_seq: Optional[int] = None) -> dict:
     """The one piece of window math every maintenance job shares.
 
     `basis` is where the job's last successful read reached (its newest
@@ -371,6 +505,12 @@ def _window_dict(job_id, basis, *, now: _dt.datetime,
       basis older than that bound   -> the same window, the same reason,
                                        `gap_capped` True (the gap is treated
                                        as a first run; cr1#609 build default)
+      a carry-over marker on a      -> since the marker, reason `cursor`,
+      recent receipt, up to             not capped: the job is still working
+      HOLD_GRACE_DAYS past the bound    through items it has read
+      a marker past that grace, on  -> the bound's window, `gap_capped` True
+      a recent receipt                  and `hold_dropped` True: the hold is
+                                        given up, and the fire says so once
       otherwise                     -> since the basis, reason `cursor`,
                                        no floor and no cap
 
@@ -380,6 +520,7 @@ def _window_dict(job_id, basis, *, now: _dt.datetime,
     this file and watches section [2] go red.
     """
     floor_start = now - _dt.timedelta(days=MAINTENANCE_WINDOW_DAYS)
+    hold_floor = floor_start - _dt.timedelta(days=HOLD_GRACE_DAYS)
     out = {
         "job_id": normalize_task_id(job_id),
         "since": floor_start.isoformat(),
@@ -396,12 +537,29 @@ def _window_dict(job_id, basis, *, now: _dt.datetime,
                                      if incomplete_before else None),
         "cap_days": float(MAINTENANCE_WINDOW_DAYS),
         "error": error,
+        # cr1#761: the book position of the receipt this window opens at. A
+        # record that reached the book after it is in the window however it
+        # is dated (a meeting held before the last run but captured after).
+        # None for a job with no receipt or a leg that keeps its own cursor.
+        "since_seq": since_seq,
     }
     if basis is None:
         return out
+    if (basis == incomplete_before and basis >= hold_floor
+            and last_receipt is not None and last_receipt >= floor_start):
+        return _from_basis(out, basis, now)  # a hold, not a gap
+    # The grace ran out on a seat that kept running: no gap, but the span the
+    # marker still held is given up here.
+    if (basis < floor_start and basis == incomplete_before
+            and last_receipt is not None and last_receipt >= floor_start):
+        out["hold_dropped"] = True  # present only then: a plain window is unchanged
     if basis < floor_start:
         out["gap_capped"] = True
         return out
+    return _from_basis(out, basis, now)
+
+
+def _from_basis(out: dict, basis: _dt.datetime, now: _dt.datetime) -> dict:
     out["since"] = basis.isoformat()
     out["since_aware"] = to_connector_iso(basis)
     out["reason"] = WINDOW_REASON_CURSOR
@@ -430,6 +588,9 @@ def maintenance_window(workspace_root, job_id: str, *,
       last_receipt                the newest receipt's time, or None
       window_incomplete_before    the batch-cap marker, when the newest
                                   receipt carries one
+      since_seq                   the newest receipt's place in the book
+                                  (cr1#761): a record appended after it is
+                                  in the window whatever its own time
       cap_days / job_id / error   echoed, so a logged window is
                                   self-describing
 
@@ -444,9 +605,88 @@ def maintenance_window(workspace_root, job_id: str, *,
         point = last_successful_point(workspace_root, job_id)
     except Exception as exc:  # noqa: BLE001 - best-effort by contract
         return _window_dict(job_id, None, now=now, error=repr(exc)[:200])
-    return _window_dict(job_id, point["dt"], now=now,
-                        last_receipt=point["receipt_dt"],
-                        incomplete_before=point["incomplete_before"])
+    out = _window_dict(job_id, point["dt"], now=now,
+                       last_receipt=point["receipt_dt"],
+                       incomplete_before=point["incomplete_before"],
+                       since_seq=point.get("receipt_seq"))
+    # cr1#740: a newer receipt that did not move the window (a skip, a
+    # blocked read) is named, so a plan can say why the window reaches back
+    # past the job's newest receipt.
+    out["held_by_status"] = point.get("held_by_status")
+    return out
+
+
+def gap_unread_span(window) -> Optional[dict]:
+    """The days a long gap cost (cr1#746), or None for any other window:
+    `{"from", "to", "days"}`, ISO dates, machine-local.
+
+    A gap is the job's newest receipt older than the bound. A window held
+    back by a carry-over marker on a recent receipt is not one, however old
+    the marker: the seat ran, and nothing was left unread by being away. The
+    span runs from where the last read reached up to the day before the
+    window opens, and always names at least one day: a gap of thirty days
+    and a few hours lost those hours."""
+    win = window if isinstance(window, dict) else {}
+    if not win.get("gap_capped"):
+        return None
+    last = _parse_iso_local(win.get("last_receipt"))
+    since = _parse_iso_local(win.get("since"))
+    if last is None or since is None or last >= since:
+        return None
+    marker = _parse_iso_local(win.get("window_incomplete_before"))
+    first = min(last, marker or last).date()
+    end = max(first, since.date() - _dt.timedelta(days=1))
+    return {"from": first.isoformat(), "to": end.isoformat(),
+            "days": (end - first).days + 1}
+
+
+def gap_capped_line(window) -> str:
+    """The one sentence the owner reads when a gap longer than the bound was
+    cut to the bound (cr1#746): which days were not read. Empty for any
+    other window. `maintenance_dispatcher` says it once per fire on the run
+    receipt; no job's own summary carries it, because nothing reads those."""
+    span = gap_unread_span(window)
+    if span is None:
+        return ""
+    n = span["days"]
+    bound = _trim(MAINTENANCE_WINDOW_DAYS)
+    dates = (span["from"] if n == 1 else f"{span['from']} to {span['to']}")
+    return (f"After a long gap only the newest {bound} days were read: {n} "
+            f"day{'s' if n != 1 else ''} ({dates}) "
+            f"{'were' if n != 1 else 'was'} not.")
+
+
+def hold_dropped_span(window) -> Optional[dict]:
+    """The days a carry-over marker gave up when it passed the grace, or None
+    for any other window (cr1#746, cr1#741): `{"from", "to", "days"}`, ISO
+    dates, machine-local, from the marker to the day before the window now
+    opens. Not a gap: this seat kept running, so it never reads as one. A
+    held window inside the grace is None, however old its marker."""
+    win = window if isinstance(window, dict) else {}
+    if not win.get("hold_dropped"):
+        return None
+    marker = _parse_iso_local(win.get("window_incomplete_before"))
+    since = _parse_iso_local(win.get("since"))
+    if marker is None or since is None or marker >= since:
+        return None
+    first = marker.date()
+    end = max(first, since.date() - _dt.timedelta(days=1))
+    return {"from": first.isoformat(), "to": end.isoformat(),
+            "days": (end - first).days + 1}
+
+
+def hold_dropped_line(window, job_name: str = "") -> str:
+    """The one sentence the owner reads when a held window was given up: which
+    job, which days. Empty for any other window."""
+    span = hold_dropped_span(window)
+    if span is None:
+        return ""
+    n = span["days"]
+    who = str(job_name or (window or {}).get("job_id") or "A job")
+    dates = (span["from"] if n == 1 else f"{span['from']} to {span['to']}")
+    return (f"{who} could not finish what it held back: {n} "
+            f"day{'s' if n != 1 else ''} ({dates}) "
+            f"{'were' if n != 1 else 'was'} dropped and will not be read again.")
 
 
 def window_from_cursor(job_id: str, cursor, *,
@@ -459,6 +699,183 @@ def window_from_cursor(job_id: str, cursor, *,
     now = _parse_iso_local(now) or _now_local()
     basis = _parse_iso_local(cursor)
     return _window_dict(job_id, basis, now=now, last_receipt=basis)
+
+
+def _page_days(value, fallback: float = PAGE_FIRST_DAYS) -> float:
+    return min(PAGE_MAX_DAYS, max(PAGE_MIN_DAYS, _coerce_number(value, fallback)))
+
+
+def paged_window(workspace_root, job_id: str, *, page_days=None,
+                 now: Optional[_dt.datetime] = None) -> dict:
+    """`maintenance_window`, plus the ONE page of it this fire reads
+    (cr1#948, cr1#941). The shared answer to a 30-day first run (or a long
+    gap) that one background fire cannot read.
+
+    Returns the `maintenance_window` dict unchanged, with one key added,
+    `PAGE_FIELD` ("window_page"):
+      since / until              machine-local naive ISO: the page. `since`
+                                 is the window's own start; `until` is
+                                 `since` plus the page span, or the
+                                 window's end when that comes first
+      since_aware / until_aware  the same instants with the machine's UTC
+                                 offset: what the connector query takes
+      days                       the page span actually read, in days
+      span_days                  the span this page was sized at
+      last                       True when the page reaches the window's
+                                 end (the present)
+      after_short                True when the previous page's read stopped
+                                 short (its span is kept, not doubled)
+
+    The page span: `page_days` when the caller names one, else sized from
+    the job's previous page on its newest window-moving receipt
+    (`next_days`), else `PAGE_FIRST_DAYS`; always inside `PAGE_MIN_DAYS` to
+    `PAGE_MAX_DAYS`. A window shorter than the span is one page, `last`
+    True, read exactly as before: a steady-state fire is not narrowed.
+
+    The fire reads ONLY `[since, until]` of the page, every page of the
+    connector inside it, then hands the window to `page_receipt_fields`,
+    whose answer goes on the job's receipt. That is the whole contract; a
+    job adopts paging by calling these two and changing nothing else. The
+    receipt must be one whose status moves the window
+    (`receipt_moves_window`: complete, degraded, or none), or its marker is
+    never read. Reads only; never raises (a failed read of the previous
+    page sizes this one at `PAGE_FIRST_DAYS`)."""
+    now_dt = _parse_iso_local(now) or _now_local()
+    out = maintenance_window(workspace_root, job_id, now=now_dt)
+    prev = None
+    try:
+        prev = last_successful_point(workspace_root, job_id).get("page")
+    except Exception:  # noqa: BLE001 - a page is sized best-effort
+        prev = None
+    if page_days is not None:
+        span = _page_days(page_days)
+    elif isinstance(prev, dict):
+        span = _page_days(prev.get("next_days"))
+    else:
+        span = PAGE_FIRST_DAYS
+    since = _parse_iso_local(out.get("since")) or now_dt
+    end = _parse_iso_local(out.get("until")) or now_dt
+    until = min(end, since + _dt.timedelta(days=span))
+    out[PAGE_FIELD] = {
+        "since": since.isoformat(),
+        "until": until.isoformat(),
+        "since_aware": to_connector_iso(since),
+        "until_aware": to_connector_iso(until),
+        "days": round(max(0.0, (until - since).total_seconds()) / 86400.0, 6),
+        "span_days": span,
+        "last": until >= end,
+        "after_short": bool(isinstance(prev, dict)
+                            and prev.get("read") == "short"),
+    }
+    return out
+
+
+def page_receipt_fields(window, *, read_complete=None,
+                        oldest_unhandled=None) -> dict:
+    """What a paged job's receipt carries about its page (cr1#948, cr1#941):
+    the writer half of `paged_window`. Merge the answer into the receipt's
+    data as it stands.
+
+    Args:
+      window: the dict `paged_window` returned for THIS fire (a dict with no
+        page is read as one page that is the whole window).
+      read_complete: the connector read's own word (`read_reached_end`):
+        False when the read stopped before the end of the page (more pages
+        remained unread). None or True is a read that reached the end.
+      oldest_unhandled: where an unhandled tail of the page begins, when the
+        job can name one (a batch cap or a time fence over items sorted
+        oldest first: the meeting capture can). It is IGNORED when
+        `read_complete` is False: a short read on a newest-first connector
+        left the OLDER part unlisted, so only the page's start is honest
+        there, and that is the marker (review F1).
+
+    Returns:
+      `WINDOW_INCOMPLETE_FIELD`  present when the window is not finished:
+                                 the page's start when the read stopped
+                                 short, else the oldest unhandled point when
+                                 one was named, else the page's end (the
+                                 page was read and later pages remain).
+                                 Absent once the read reached the present.
+      `PAGE_FIELD`               the page as read, with `read` ("whole",
+                                 "short" or "capped") and `next_days`, the
+                                 next page's span
+      read_partial / partial_line  present only when the window is not
+                                 finished: True, and one plain sentence that
+                                 says the read was partial and continues next
+                                 run. A partial read is never a connector
+                                 that could not be reached.
+    """
+    win = window if isinstance(window, dict) else {}
+    page = win.get(PAGE_FIELD)
+    if not isinstance(page, dict):
+        page = {"since": win.get("since"), "until": win.get("until"),
+                "span_days": win.get("days"), "last": True,
+                "after_short": False}
+    span = _page_days(page.get("span_days"))
+    short = read_reached_end(read_complete) is False
+    capped = (not short) and _parse_iso_local(oldest_unhandled) is not None
+    bounds = {"start": page.get("since"), "end": page.get("until")}
+    if short:
+        # Review F1: a read that stopped short holds the page's START,
+        # whatever `oldest_unhandled` says. A newest-first connector (the
+        # meetings search too) lists the newest items first, so an item the
+        # job processed or capped after a short listing says nothing about
+        # the older items that were never listed. Resuming past the page's
+        # start would drop them for good.
+        marker = receipt_window_marker(bounds, incomplete=True,
+                                       oldest_unhandled=page.get("since"))
+        # Review F3: halve what was actually read, not the sized span: after
+        # a quiet stretch the span can be 30 days while the page is hours.
+        read_days = _coerce_number(page.get("days"), span)
+        next_days = _page_days(min(span, read_days) / 2.0)
+        read = "short"
+    elif capped:
+        marker = receipt_window_marker(bounds, incomplete=True,
+                                       oldest_unhandled=oldest_unhandled)
+        read, next_days = "capped", span
+    else:
+        marker = (None if page.get("last") else
+                  receipt_window_marker(bounds, incomplete=True,
+                                        oldest_unhandled=page.get("until")))
+        read = "whole"
+        next_days = span if page.get("after_short") else _page_days(span * 2)
+    rec = {k: page.get(k) for k in ("since", "until", "days", "span_days",
+                                    "last")}
+    rec.update(read=read, next_days=next_days)
+    out = {PAGE_FIELD: rec}
+    if marker is None and (short or capped or not page.get("last")):
+        # No parseable page: nothing honest to resume from; the window's own
+        # start is re-read next fire (the receipt still says partial).
+        out["read_partial"] = True
+    if marker is not None:
+        out[WINDOW_INCOMPLETE_FIELD] = marker
+        out["read_partial"] = True
+    if out.get("read_partial"):
+        out["partial_line"] = page_partial_line(rec)
+    return out
+
+
+def page_partial_line(page) -> str:
+    """The one plain sentence a partial paged read says on its receipt: how
+    far it read, and that the next run carries on from there. Empty for a
+    read that reached the present."""
+    rec = page if isinstance(page, dict) else {}
+    if rec.get("read") == "whole" and rec.get("last"):
+        return ""
+    since = _parse_iso_local(rec.get("since"))
+    until = _parse_iso_local(rec.get("until"))
+    if since is None or until is None:
+        return ("Read part of the window; the next run carries on from "
+                "where this one stopped.")
+    span = f"{since.date().isoformat()} to {until.date().isoformat()}"
+    if rec.get("read") == "short":
+        return (f"Read part of {span} before stopping; the next run reads "
+                f"that span again in a smaller piece.")
+    if rec.get("read") == "capped":
+        return (f"Read {span} but handled only part of it; the next run "
+                f"carries on from the first item not handled.")
+    return (f"Caught up through {until.date().isoformat()} ({span} this "
+            f"run); the next run carries on from there until it reaches today.")
 
 
 def catchup_window(
@@ -737,7 +1154,22 @@ __all__ = [
     "MAINTENANCE_WINDOWS_FIELD",
     "WINDOW_REASON_CURSOR",
     "WINDOW_REASON_FIRST_RUN",
+    "WINDOW_MOVING_STATUSES",
+    "WINDOW_READ_FIELD",
+    "PAGE_FIELD",
+    "PAGE_FIRST_DAYS",
+    "PAGE_MIN_DAYS",
+    "PAGE_MAX_DAYS",
+    "paged_window",
+    "page_receipt_fields",
+    "page_partial_line",
+    "read_reached_end",
+    "receipt_moves_window",
     "catchup_window",
+    "gap_capped_line",
+    "gap_unread_span",
+    "hold_dropped_line",
+    "hold_dropped_span",
     "maintenance_window",
     "window_from_cursor",
     "missed_periods",

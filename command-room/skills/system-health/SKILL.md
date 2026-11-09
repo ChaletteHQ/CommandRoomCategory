@@ -1,7 +1,7 @@
 ---
 name: system-health
 surfaces: both
-description: "On-demand scheduled-task health check AND the system's self-report. Fires on: 'health check', 'is everything running', 'system health', 'are my tasks running', 'did my tasks run', 'why didn't my [task] run', 'what did you change', 'what's waiting on me', 'staff meeting', 'run our staff meeting' (the full Staff Meeting surface: pending-proposal queue + change feed). Reads run receipts, scheduler records, the proposal queue, and the change feed; answers in plain English what's running, what changed, and what's waiting on you. Health check is read-only: names the fix, never registers or edits. Does NOT fire on 'weekly cleanup' / 'maintenance' (cleanup), 'set up command room schedules' (registration), 'change my schedule' / 'add staff meeting' (change-schedule), 'usage report' (usage-report), 'prep me for [meeting]' (call-prep), or 'process the meeting' (meeting-notes)."
+description: "On-demand scheduled-task health check AND the system's self-report. Fires on: 'health check', 'is everything running', 'system health', 'are my tasks running', 'did my tasks run', 'why didn't my [task] run', 'what did you change', 'what's waiting on me', 'staff meeting', 'run our staff meeting' (the full Staff Meeting surface: pending-proposal queue + change feed), 'which version am I on' / 'what version is this' (one line, the installed version). Reads run receipts, scheduler records, the proposal queue, and the change feed; answers in plain English what's running, what changed, and what's waiting on you. Health check is read-only: names the fix, never registers or edits. Does NOT fire on 'weekly cleanup' / 'maintenance' (cleanup), 'set up command room schedules' (registration), 'change my schedule' / 'add staff meeting' (change-schedule), 'usage report' (usage-report), 'prep me for [meeting]' (call-prep), or 'process the meeting' (meeting-notes)."
 ---
 
 # system-health
@@ -73,9 +73,12 @@ A scheduler tool you cannot see yet may only be waiting to be loaded. Load first
 #    MODE; and DEVICE = the entry in get_device_info's connectedFolders whose
 #    last path segment is WS's basename -- export CR_DEVICE_WORKSPACE="$DEVICE"
 #    before the first plan, so a saved document can name the folder the
-#    customer opens. A runtime that is absent, or a runtime_version that
-#    differs, is a STOP: run the update-bridge install step. There is no
-#    container fallback.
+#    customer opens. Then hand that answer to `workspace_access.py discover
+#    --compare '<its JSON>'` in this shell: `runtime_lags: true` (the runtime
+#    is absent, or its manifest_sha is not this plugin's -- the version alone
+#    no longer changes between builds) is a STOP: run the update-bridge
+#    install step once, resolve and compare again, and if it still lags say
+#    `lags_line` and stop. There is no container fallback.
 #  2 BRAIN. When BRAIN is not null, `plan read` it first -- one call.
 #  3 HELPERS. One verb is one call (150 s budget). Render the command ONLY with
 #    `workspace_access.py plan run_helper --json '{"name":"<module:function>",
@@ -140,6 +143,19 @@ count (the switched-off ones are named once, in `info_lines`). On a cloud seat
 each counted entry of `reports` also carries `stamp_line`: the app's own
 last-run time for that task and its next run, or that the app holds it switched off (Step 3 renders them).
 
+cr1#931: never take a field out of a record, `folders` least of all. The door
+lets this helper's `task_records` carry each record's computer folder
+(`workspace_access.LISTING_ARG_HELPERS`); every other value is fenced as
+before. If the door still refuses the call, say the one sentence for a step
+that could not run and stop; never strip the field and call again. The helper
+decides the task set from the registry, not from this text: Morning Brief and
+Maintenance, plus the four Hub tasks (Hub Prep, Hub Inbox, Hub Apply, Hub
+Refresh) on a seat whose listing, trigger map or registered ids hold any one
+of them, and never a shelved chat. A raw listing row is placed by
+`schedule_backend.place_listing_rows`, the rule the schedules planner uses.
+`duplicates` names each task this seat runs more than once; its line is
+already in `lines`.
+
 The two drift lists, as the helper computes them and as this check has always
 spelled them (the contract, not a step to run):
 
@@ -183,6 +199,14 @@ verbatim like every other verdict line — fact + the event's own quoted
 diagnostic; the R3 cause-fabrication ban applies (never guess WHY it
 failed). A failure older than the task's newest successful run is history
 and the verdict already dropped it — don't resurrect it in prose.
+
+cr1#931: every failing Maintenance pass line ends with its reason, taken from
+the pass's own record by `task_watchdog.job_receipt_reason` (its receipt's
+`blocked_reason`, `fetch_blocked`, `skip_reason`, `partial_line` and the like,
+quoted as written; else the newest Maintenance run's word about it). A pass
+the fires file as failed (`jobs_failed`, the list the Hub's banner reads) is
+named too, not only one that stopped recording. Render the line whole; never
+drop its reason or add one of your own.
 
 ## Step 3 — Render the answer
 
@@ -258,6 +282,7 @@ this seat's writer it answers `writer_identity_required`, and then the alarm
 lines are the one part of the self-report that does not render. `alarms` is
 that answer's list followed by `git_lint`.
 
+- **Logged bugs still open (cr1#852):** one more read beside the data, `run_helper` naming `bug_log:open_bug_count` with `{"workspace_root": "<WS>"}`; render its `line` verbatim as ONE line after the task lines, and nothing when it is empty. The line lists every open bug with its number, the only place the owner sees that number. The phrase it names, `mark bug <number> resolved`, is report-bug's.
 - **Substrate alarms (FS-04/05/06/15 + SYNC1 — render FIRST, verbatim):** every line in `alarms` renders verbatim, most-severe first, ABOVE the rest of the self-report. These are the log-clobber, stale-view (SYNC1 A1 — the view is behind its own high-water mark), unreadable-JSON, and duplicate-entry alarms — LOUD by design (the dogfood found the readers degrading silently). `substrate_alarm_lines` also runs `alarm_artifacts.sweep_alerts` on the way through, so a resolved regression alert self-clears here rather than lingering (SYNC1 A2 — an alarm must not outlive its truth). The `check_git_in_drive` lines (SYNC1 B4) are advisory and render last. Empty → render nothing here.
 
 ### SYNC1 — substrate-sync doctrine (MANDATORY reads)
@@ -345,14 +370,24 @@ The Tue/Thu quiet-chased-tail sweep shipped Phase 4 (2026-07-02) as the daily co
 - **A fire can be on schedule and still half-failed (SPEC BRIEFMERGE §D).** The morning-brief fire runs TWO legs — meeting prep first, then the digest — and writes ONE receipt carrying both. `health_verdict` folds `legs` findings in the same way it folds maintenance job findings: they ride the problem lines and the attention count, and they never move the task out of its bucket, because the brief genuinely did run. "Your Morning Brief ran, but meeting prep didn't" is a real finding with a real fix; report it and say nothing when both legs ran. A receipt with no leg fields is a pre-BRIEFMERGE fire — silence, not a finding.
 - **Skipped is not failed, quiet is not broken, and waiting is not failed (T2 FIRE1, FIX-7).** A prep leg recorded as `skipped` is a decision the fire made — a typed `morning briefing` never runs the prep leg, so its receipt always says `skipped` — and it is never reported as prep failing. A quiet maintenance job (Old Questions Answered, Memory Coverage Check, the schedule realign) writes nothing on a day with nothing to do, so its missing receipt is never "hasn't recorded any work". Meeting Capture left waiting by the maintenance fire is waiting, not failed: `health_verdict` says the one waiting sentence in its `info_lines`. Only the verdict's own `lines` name a problem; never read the receipts yourself to find one.
 - **A RETIRED task is quiet too, and for a different reason** — membership is `schedule_config.RETIRED_TASKS` (`pulse`, eliminated by SPEC LIFECYCLE1; `upcoming-meetings`, merged into the morning brief by SPEC BRIEFMERGE; `past-meetings`, RENAMED to `end-of-day` by SPEC EOD2), never a name list here. A later-add is absent because the workspace hasn't added it YET; a retired task is absent because it is GONE. Both are silent, and the retired class stays silent PERMANENTLY: never report its absence, never propose adding it, never count it as a missing chat in any completeness check. If a workspace still has one REGISTERED, that is not a health finding either — the retirement offer belongs to the update bridge (propose, never silent), not to the watchdog. This is structural, not discipline: a retired id is out of `DEFAULT_SCHEDULES`, and `check_tasks` reports only what the merged config carries.
-- **A SHELVED chat is quiet too, and absent is normal (SHELVE1, cr1#618).** Membership is `schedule_config.SHELVED_TASK_IDS` (Inbox, End of Day, Friday Wrap, Waiting On, My Plate): the cockpit page shows those surfaces, the bridge's reinstall removes their triggers, and a seat that still carries one hears `schedule_config.shelved_line(task_id)` once. Never report a shelved chat as missing, late or stopped.
-- **A still-registered `past-meetings` is a HEALTHY End of Day chat, and the watchdog must never say otherwise (SPEC EOD2).** The rename is propose-only, so most of the fleet will run the predecessor id for a long time — possibly forever, since nothing degrades. Two halves make that silence correct rather than lucky, and both are in code: `check_tasks` answers "is `end-of-day` registered?" and "when did it last fire?" over the SERVING set (`schedule_config.renamed_predecessors`), so a machine with only `past-meetings` reports End of Day as registered and on schedule; and `plain_english_lines` renders that row under the name the customer's Scheduled list shows (`served_by`), so a genuine finding about that chat says "Past Meetings" to a customer whose sidebar says Past Meetings. Never report `end-of-day` as "missing from the schedule" on a workspace that has the predecessor — the fix that sentence recommends (`set up command room schedules`) is fenced from doing it, so the customer would be sent in a circle.
+- **A SHELVED chat is quiet too, and absent is normal (SHELVE1, cr1#618).** Membership is `schedule_config.SHELVED_TASK_IDS` (Inbox, End of Day, Friday Wrap, Waiting On, My Plate): the cockpit page shows those surfaces, the bridge's reinstall removes their triggers, and a seat that still carries one hears `schedule_config.shelved_line(task_id)` once. Never report a shelved chat as missing, late or stopped. Since cr1#931 this is structural too: `check_tasks` reads `task_watchdog.seat_task_specs`, which leaves every shelved id out even when a stale `registered_taskIds` still lists it, and adds the four Hub tasks on a seat that has the Hub (a missing one says `update my hub`).
+- **A still-registered `past-meetings` is a HEALTHY End of Day chat, and the watchdog must never say otherwise (SPEC EOD2).** No rename is offered (`end-of-day` is shelved, cr1#847), so a seat that still holds the predecessor id runs it until it is paused or the cloud reinstall removes it, and nothing degrades. Two halves make that silence correct rather than lucky, and both are in code: `check_tasks` answers "is `end-of-day` registered?" and "when did it last fire?" over the SERVING set (`schedule_config.renamed_predecessors`), so a machine with only `past-meetings` reports End of Day as registered and on schedule; and `plain_english_lines` renders that row under the name the customer's Scheduled list shows (`served_by`), so a genuine finding about that chat says "Past Meetings" to a customer whose sidebar says Past Meetings. Never report `end-of-day` as "missing from the schedule" on a workspace that has the predecessor — the fix that sentence recommends (`set up command room schedules`) is fenced from doing it, so the customer would be sent in a circle. Since cr1#931 the health check reports `end-of-day` under neither id: it is shelved, so `seat_task_specs` leaves it out, and the serving-set read stays for any later rename.
 - **Don't fabricate a diagnosis.** If the watchdog returns a finding you can't explain, surface the finding and the named fix — never speculate about causes beyond the generic self-serve list (which is possibilities, not a diagnosis). "The computer was likely asleep" as an asserted cause is the exact fabricated-narrative class the 2026-07 dogfood catalogued (F-10/F-43/F-47).
 - **An empty scheduler list is a vantage question before it is a finding.** `health_verdict` checks the substrate's registration history first (F-40); trust its `vantage` verdict. A cloud/remote chat reading an empty machine-local registry and reporting "nothing is registered" is the false total-outage failure this skill exists to never repeat.
 
 ## Narration leak scan (CUT-C item 8 — MANDATORY on every composed line)
 
 Widget bodies are scanned inside `widget_transport.render_and_persist`; the PROSE this skill composes around them is not, unless this step runs. Before posting any sentence you composed — an ack, a header, a summary, a pointer, a "why" line — run `validate_chat_output(<the text>)` from `chat_output_renderer.py` (`shared/scripts/`). It raises `LeakDetectedError` on a raw id (`person_NNN`, `project_NNN`, `org_NNN`, a `cmt_` / `bp_` / `pcand:` wire id), an event or field name, a file name or path, or a score. ABORT the post and rewrite the sentence with the entity's name (`narration_names.humanize(text, narration_names.name_index(<WORKSPACE>))` is the one substitution). NEVER catch the error and post anyway. Text relayed byte-exact from a driver or the transport is already scanned and is not re-composed.
+
+## Which version am I on (cr1#118, owner ruling 2026-11-06)
+
+`which version am I on` and `what version is this` answer in ONE line and stop: no health check, no self-report. The seat answers for itself, from the files the plugin ships: the version in `plugin.json` and the workspace runtime version the door forwards. No fleet view, and nothing is reported home (ruling B10). One read, on every seat the way every other line in this file runs:
+
+```bash
+python3 "$RT/shared/scripts/workspace_access.py" run_helper --json '{"args": {"plugin_version": "<the installed plugin version: the version field of $PLUGIN_ROOT/.claude-plugin/plugin.json, read in this chat's own shell>", "workspace_root": "<WS>"}, "name": "cockpit_helpers:version_answer"}'
+```
+
+`plugin_version` is read HERE, from the plugin this chat runs from: on a merged seat the helper runs from the staged runtime, whose own `plugin.json` is the runtime's copy, so it cannot read the installed plugin's version itself. Post the answer's `line` as the whole turn. It reads "You are on Command Room 5.x.y." and adds ", workspace runtime 5.x.z" only when the two differ, which is the one case worth a word (the update bridge's install step is what closes that gap). The Hub page shows the same version in its footer after `update my hub`.
 
 ## Routing (full trigger corpus)
 

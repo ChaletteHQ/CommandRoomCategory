@@ -2,6 +2,21 @@
 
 What changed in each update, newest first. This file is generated from the release manifests by the maintainer's tooling and is not edited by hand.
 
+## v5.38.0 (2026-11-09)
+
+A simpler Hub that leads with your own work and people, and a Maintenance that now runs every job on your setup and catches up on mail and meetings a little at a time.
+
+- The Hub's Today tab now shows only your own work and people: a one-line summary of the day, the one thing to do first, your priorities and reminders, who owes you a reply, and who you should follow up with, then your meetings. The day's questions have moved to the Review tab, which shows how many are waiting, and overdue items are a filter inside Commitments with a late count on its tab. There is one Apply button, and it says how many changes are waiting. Adding a priority or a reminder now saves it straight away when nothing else is waiting. You can also add one from any chat: say 'add to my priorities' followed by the item. Say 'rebuild my hub' to get the new page.
+- Maintenance now runs every one of its jobs when your files are on your computer and your chats run in the cloud: the weekly tidy-up, the weekly insights and the monthly report, and meeting capture, which no longer waits for an end of day chat. Mail and meetings it has never read are caught up a few days at a time, so the first runs finish and each one says how far it got. Typing 'run maintenance' now runs the same steps as the scheduled run, including your mail and chat.
+- Asking for a health check now lists the tasks your setup really runs, tells you when one has been set up twice, and gives each pass that did not finish its own reason in plain words. 'Clean up my commitments' now works on your setup too. An update no longer deletes and recreates your Morning Brief or Maintenance: it keeps them, sets up only one that is truly missing, and tells you when one has been set up twice.
+
+## v5.37.0 (2026-11-08)
+
+The Hub gains Overdue and Settings tabs and this morning's brief; Maintenance no longer loses what it read, and a promise closes only on clear evidence.
+
+- The Hub has grown. A new Overdue tab shows every promise past its date, what you owe and what is owed to you, oldest first, and a late item owed to you offers a chase: one press makes a draft citing where the promise came from, and nothing is sent. A new Settings tab shows what has been learned and every setting, lets you change a learned rule and how many questions you get a day, and ends with a short guide to using Command Room (also when you type 'how do I use this'). This morning's brief now opens the Today tab, and people and project questions are answered with a click. Say 'update my hub' to get the new page.
+- Closing is more careful. When the evidence is unsure, a close now becomes a proposal on the Hub's Review tab for you to confirm. A meeting closes a promise outright only when you plainly report it done to the other person in a meeting of two. Two promises that look alike stay as two, so nothing disappears; drop the copy if it is one. An archived project asks before it comes back, and a reinstall keeps the times you set. 'Show my list' now leads to your reminders, and the balance and board pack chats are retired.
+
 ## v5.36.0 (2026-11-06)
 
 The Hub can send and draft for you, and gains Review and Week tabs.
